@@ -108,8 +108,8 @@ void      rc_arena_deinit(rc_arena *a);
 
 /* Bump-allocate size bytes and return a valid pointer; the result is NOT
  * guaranteed to be zeroed.  size must be non-zero (asserted) and the arena
- * must have space (running out is an RC_PANIC).  NEVER returns NULL - callers
- * must not check the result for NULL. */
+ * must have space (running out calls the out-of-memory handler, see below).
+ * NEVER returns NULL - callers must not check the result for NULL. */
 void     *rc_arena_alloc(rc_arena *a, uint32_t size);
 
 /* Like rc_arena_alloc, but guarantees the returned memory is zeroed.
@@ -122,7 +122,8 @@ void     *rc_arena_alloc_zero(rc_arena *a, uint32_t size);
 bool      rc_arena_free(rc_arena *a, void *ptr, uint32_t size);
 
 /* Resize the allocation at ptr.  New bytes when growing are NOT zeroed.
- * new_size must be non-zero (asserted); running out of space is an RC_PANIC.
+ * new_size must be non-zero (asserted); running out of space calls the
+ * out-of-memory handler.
  * Never returns NULL.  See rc_arena_realloc_zero for a zeroing variant. */
 void     *rc_arena_realloc(rc_arena *a, void *ptr, uint32_t old_size, uint32_t new_size);
 
@@ -133,6 +134,19 @@ void     *rc_arena_realloc_zero(rc_arena *a, void *ptr, uint32_t old_size, uint3
 /* Reset to base and decommit all pages except the first, returning
  * physical memory to the OS.  The arena remains valid afterwards. */
 void      rc_arena_reset(rc_arena *a);
+
+/* ---- running out ---- */
+
+/* Called when an allocation of size bytes cannot be met: it would pass the
+ * reservation, or the OS will not commit the pages.  The arena is left as it
+ * was before the request.  The handler must not return - it exits, or
+ * longjmps somewhere that abandons the work - and if it does return, or no
+ * handler is set (the default), the allocation is an RC_PANIC. */
+typedef void (*rc_arena_oom_handler)(const rc_arena *a, uint32_t size);
+
+/* Install the process-wide out-of-memory handler (NULL for none) and return
+ * the previous one.  Set it at startup, before other threads allocate. */
+rc_arena_oom_handler rc_arena_set_oom_handler(rc_arena_oom_handler handler);
 
 /* ---- trivial inline functions ---- */
 

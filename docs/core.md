@@ -73,8 +73,9 @@ grouped by category; every public type, function, and macro is covered.
 virtual-memory-backed bump allocator that reserves a large address range up
 front (so the base never moves and pointers stay valid for the arena's
 lifetime) and commits physical pages on demand. Allocation is a pointer bump,
-aligned to `RC_MAX_ALIGN`, and never returns NULL - running out of space is an
-`RC_PANIC`, so results are never NULL-checked. Lifetimes are wholesale: free an
+aligned to `RC_MAX_ALIGN`, and never returns NULL - running out of space goes
+to the out-of-memory handler (below), else an `RC_PANIC` - so results are never
+NULL-checked. Lifetimes are wholesale: free an
 arena, not individual objects. Passing an arena *by value* hands the callee a
 snapshot of the bump pointer, so its allocations are reclaimed for free on
 return - the standard scratch pattern:
@@ -107,6 +108,17 @@ arena is the failure/empty state - check `base` after creation.
 | `rc_arena_free(a, ptr, size) -> bool` | reclaim `ptr` if it is the latest allocation (true); otherwise a no-op (false) |
 | `rc_arena_free_to(a, offset)` | rewind `top` to an earlier mark, freeing everything after it in O(1) |
 | `rc_arena_reset(a)` | rewind `top` to 0 and decommit every page but the first, returning physical memory to the OS |
+| `rc_arena_set_oom_handler(handler) -> rc_arena_oom_handler` | install the process-wide out-of-memory handler (NULL for none), returning the previous one |
+
+Allocation never fails from the caller's point of view. When a request cannot
+be met - it would pass the reservation, or the OS will not commit the pages -
+the arena calls the out-of-memory handler, a `void (*)(const rc_arena *a,
+uint32_t size)` given the arena and the bytes asked for, with the arena still
+as it was before the request. The handler must not return: a program might
+report the problem and `exit`, or `longjmp` out of the work it abandons. With
+no handler set (the default), or if the handler returns, it is an `RC_PANIC`.
+The handler is process-wide, so set it at startup, before other threads
+allocate.
 
 The in-place growth of the latest allocation is what makes **one growable
 container per arena** the optimal usage: when an array is its arena's sole

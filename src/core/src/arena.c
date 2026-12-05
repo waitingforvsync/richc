@@ -98,6 +98,18 @@ static void rc_platform_release(void *addr, size_t size)
 
 /* ---- private helpers ---- */
 
+static rc_arena_oom_handler rc_arena_oom = NULL;
+
+/* An allocation of size bytes cannot be met.  The handler is not meant to
+ * come back; if it does, or there is none, we trap as ever. */
+static void rc_arena_out_of_memory(const rc_arena *a, uint32_t size)
+{
+    if (rc_arena_oom) {
+        rc_arena_oom(a, size);
+    }
+    RC_PANIC(false);
+}
+
 static uint32_t rc_arena_align_up(uint32_t n)
 {
     uint32_t align = RC_MAX_ALIGN;
@@ -128,7 +140,9 @@ static void *rc_arena_realloc_impl(rc_arena *a, void *ptr, uint32_t old_size, ui
 
     uint32_t aligned_old = rc_arena_align_up(old_size);
     uint32_t aligned_new = rc_arena_align_up(new_size);
-    RC_PANIC(aligned_new >= new_size);              // alignment rounding did not overflow (else it reads as a shrink)
+    if (aligned_new < new_size) {
+        rc_arena_out_of_memory(a, new_size);        // alignment rounding overflowed (else it reads as a shrink)
+    }
     uint32_t ptr_offset  = (uint32_t)(size_t)((char *)ptr - a->base);
     bool     is_last     = (ptr_offset + aligned_old == a->top);
 
@@ -140,11 +154,12 @@ static void *rc_arena_realloc_impl(rc_arena *a, void *ptr, uint32_t old_size, ui
         }
 
         // Grow in place.  Checked before the addition, which could wrap past the reservation.
-        RC_PANIC(aligned_new <= a->reserved - ptr_offset);   // the grown block fits the reservation
+        if (aligned_new > a->reserved - ptr_offset) {
+            rc_arena_out_of_memory(a, new_size);    // the grown block would not fit the reservation
+        }
         uint32_t new_top = ptr_offset + aligned_new;
-        if (new_top > a->committed) {
-            bool committed = rc_arena_grow_committed(a, new_top);
-            RC_PANIC(committed);                    // the OS committed the pages
+        if (new_top > a->committed && !rc_arena_grow_committed(a, new_top)) {
+            rc_arena_out_of_memory(a, new_size);    // the OS would not commit the pages
         }
         a->top = new_top;
         return ptr;
@@ -154,7 +169,7 @@ static void *rc_arena_realloc_impl(rc_arena *a, void *ptr, uint32_t old_size, ui
     if (aligned_new <= aligned_old)
         return ptr;             // shrink: no-op
 
-    void *new_ptr = rc_arena_alloc(a, new_size);    // panics on OOM, never NULL
+    void *new_ptr = rc_arena_alloc(a, new_size);    // never NULL: running out goes to the handler
     memcpy(new_ptr, ptr, old_size);
     return new_ptr;
 }
@@ -199,13 +214,13 @@ void *rc_arena_alloc(rc_arena *a, uint32_t size)
     RC_ASSERT(size != 0);
 
     uint32_t aligned = rc_arena_align_up(size);
-    RC_PANIC(aligned >= size);                  // alignment rounding did not overflow
-    RC_PANIC(aligned <= a->reserved - a->top);  // the request fits the reservation
+    if (aligned < size || aligned > a->reserved - a->top) {
+        rc_arena_out_of_memory(a, size);        // alignment rounding overflowed, or past the reservation
+    }
 
     uint32_t new_top = a->top + aligned;
-    if (new_top > a->committed) {
-        bool committed = rc_arena_grow_committed(a, new_top);
-        RC_PANIC(committed);                    // the OS committed the pages
+    if (new_top > a->committed && !rc_arena_grow_committed(a, new_top)) {
+        rc_arena_out_of_memory(a, size);        // the OS would not commit the pages
     }
 
     void *result = a->base + a->top;
@@ -264,4 +279,11 @@ void rc_arena_reset(rc_arena *a)
         a->committed = keep;
     }
     a->top = 0;
+}
+
+rc_arena_oom_handler rc_arena_set_oom_handler(rc_arena_oom_handler handler)
+{
+    rc_arena_oom_handler previous = rc_arena_oom;
+    rc_arena_oom = handler;
+    return previous;
 }

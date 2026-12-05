@@ -1,6 +1,8 @@
 #include "richc/arena.h"
 #include "richc/test.h"
 
+#include <setjmp.h>
+
 // Most tests run against a fresh default arena provided by this fixture.
 RC_TEST_GROUP_DATA(arena) {
     rc_arena a;
@@ -64,6 +66,60 @@ RC_TEST(arena, alloc_fills_reservation)
     void *p = rc_arena_alloc(&a, a.reserved);
     RC_CHECK_TRUE(p != NULL);
     rc_arena_deinit(&a);
+}
+
+/* ---- running out ---- */
+
+// The handler escapes back to the test by longjmp, the way a caller abandons work it
+// cannot finish. Anything read after the jump lives in static storage, as setjmp asks.
+static jmp_buf  oom_escape;
+static uint32_t oom_size;
+static rc_arena oom_arena;
+static void    *oom_block;
+
+static void oom_jump(const rc_arena *a, uint32_t size)
+{
+    RC_CHECK_TRUE(a == &oom_arena);
+    oom_size = size;
+    longjmp(oom_escape, 1);
+}
+
+RC_TEST(arena, oom_handler_alloc)
+{
+    oom_arena = rc_arena_make(1);   // one page
+    oom_size  = 0;
+    rc_arena_oom_handler previous = rc_arena_set_oom_handler(oom_jump);
+
+    if (setjmp(oom_escape) == 0) {
+        rc_arena_alloc(&oom_arena, 16);
+        rc_arena_alloc(&oom_arena, oom_arena.reserved);   // past the reservation
+        RC_CHECK_TRUE(false);                             // never comes back
+    }
+    RC_CHECK(oom_size, ==, oom_arena.reserved);
+    RC_CHECK(oom_arena.top, ==, RC_MAX_ALIGN);            // the failed request took nothing
+    RC_CHECK_TRUE(rc_arena_alloc(&oom_arena, 16) != NULL);   // and the arena carries on
+
+    RC_CHECK_TRUE(rc_arena_set_oom_handler(previous) == oom_jump);
+    rc_arena_deinit(&oom_arena);
+}
+
+RC_TEST(arena, oom_handler_realloc)
+{
+    oom_arena = rc_arena_make(1);   // one page
+    oom_size  = 0;
+    oom_block = rc_arena_alloc(&oom_arena, 16);
+    rc_arena_oom_handler previous = rc_arena_set_oom_handler(oom_jump);
+
+    if (setjmp(oom_escape) == 0) {
+        rc_arena_realloc(&oom_arena, oom_block, 16, oom_arena.reserved + 1);   // grow in place, too far
+        RC_CHECK_TRUE(false);
+    }
+    RC_CHECK(oom_size, ==, oom_arena.reserved + 1);
+    RC_CHECK(oom_arena.top, ==, RC_MAX_ALIGN);
+    RC_CHECK_TRUE(rc_arena_realloc(&oom_arena, oom_block, 16, 32) == oom_block);   // in place still works
+
+    rc_arena_set_oom_handler(previous);
+    rc_arena_deinit(&oom_arena);
 }
 
 /* ---- alloc ---- */
